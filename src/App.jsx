@@ -70,7 +70,7 @@ const COL_NOTI_LOG = "noti_log"; // 발송된 알림 이력 (관리자 알림함
 const COL_ADMIN_META = "admin_meta"; // 관리자별 메타(알림함 마지막 읽은 시각)
 const COL_COUNTERS = "counters"; // 문서번호 발급용 연도별 순번 카운터
 // 앱 버전 — 기능 추가/수정 시마다 날짜를 오늘 날짜로, 같은 날 여러 번 바뀌면 뒤 리비전(r1,r2...) 올려주세요
-const APP_VERSION = "v2026.07.13-r38";
+const APP_VERSION = "v2026.07.13-r39";
 
 // 변경 이력 (관리자 > 설정 > 변경 이력에 표시) — 수정할 때마다 맨 아래에 { v: "날짜-rN", text: "한 줄 요약" }을 추가하세요. 화면에는 최신순으로 보입니다.
 // 2026.07.13 이전은 버전 번호가 없던 "초기" 기록과 날짜별 리비전(07.03~07.09)으로 정리되어 있습니다.
@@ -179,6 +179,7 @@ const CHANGELOG = [
   { v: "07.13-r36", text: "잔업 계산 변경 — 조기출근·퇴근 후 잔업을 각각 30분 미만이면 제외 후 합산" },
   { v: "07.13-r37", text: "설정에 변경 이력 항목 추가(관리자 전용)" },
   { v: "07.13-r38", text: "변경 이력에 7/13 이전 기록(초기 개발~07.09-r13) 추가" },
+  { v: "07.13-r39", text: "퇴직금 평균임금 산정기간 정확화 — 퇴직일 입력 안내(마지막 근무일의 다음 날), 3개월 구간·일수 계산 수정(월말 보정), 걸치는 달 일할 반영, 급여 기록 없는 달 경고" },
 ];
 
 // 문서 종류
@@ -2423,6 +2424,41 @@ function calcIncomeTax(taxBase) {
   return 0;
 }
 
+// ── 평균임금 산정기간 계산 헬퍼 ──────────────────────────────────
+// 기준: 퇴직일 = 마지막 근무일의 다음 날. 산정기간 = [퇴직일 3개월 전, 퇴직일 전날] (달력 일수, 퇴직일 당일 제외)
+const DAY_MS = 86400000;
+function toUTCms(str) { const [y, m, d] = String(str).split("-").map(Number); return Date.UTC(y, m - 1, d); }
+function fmtYMD(ms) { const d = new Date(ms); return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`; }
+// n개월 전/후 같은 날짜 — 그 달에 해당 일이 없으면 말일로 보정 (예: 5/31의 3개월 전 = 2/28)
+function addMonthsClamped(ms, delta) {
+  const d = new Date(ms);
+  const y = d.getUTCFullYear(), m = d.getUTCMonth() + delta, day = d.getUTCDate();
+  const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return Date.UTC(y, m, Math.min(day, lastDay));
+}
+function calcAvgWagePeriod(retireStr) {
+  const R = toUTCms(retireStr);
+  const S = addMonthsClamped(R, -3);
+  const days = Math.round((R - S) / DAY_MS);
+  const lastWorkDay = R - DAY_MS;
+  const months = [];
+  const sd = new Date(S);
+  let cur = Date.UTC(sd.getUTCFullYear(), sd.getUTCMonth(), 1);
+  while (cur <= lastWorkDay) {
+    const cd = new Date(cur);
+    const next = Date.UTC(cd.getUTCFullYear(), cd.getUTCMonth() + 1, 1);
+    const from = Math.max(cur, S), to = Math.min(next, R);
+    months.push({
+      ym: fmtYMD(cur).slice(0, 7),
+      monthDays: Math.round((next - cur) / DAY_MS),
+      overlap: Math.round((to - from) / DAY_MS),
+      from, to,
+    });
+    cur = next;
+  }
+  return { S, R, days, lastWorkDay, months };
+}
+
 // ── 퇴직금 계산 ────────────────────────────────────────────────
 function AdminSeverance({ users, memberInfo, annual, onBack }) {
   const members = users.filter(u => u.role === "member" && (!u.status || u.status === "active"));
@@ -2460,30 +2496,38 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
     const all = snap.docs.map(d => d.data()).filter(w => w.userId === selUser);
     all.sort((a, b) => b.yearMonth.localeCompare(a.yearMonth));
 
-    // 퇴직일 기준 직전 3개월
-    const d3ago = new Date(retire); d3ago.setMonth(d3ago.getMonth() - 3);
-    const recentWages = all.filter(w => {
-      const wDate = new Date(w.yearMonth + "-01");
-      return wDate >= d3ago && wDate < retire;
-    }).slice(0, 3);
+    // 평균임금 산정기간: 퇴직일(마지막 근무일의 다음 날) 직전 3개월 — 달력 일수 기준
+    const period = calcAvgWagePeriod(retireDate);
+    const calDays3 = period.days;
 
-    const calDays3 = Math.floor((retire - d3ago) / (1000 * 60 * 60 * 24));
+    // 기간에 걸치는 달별 임금 (월 단위 기록을 기간에 포함된 일수만큼 일할로 반영)
+    const wageByMonth = {};
+    all.forEach(w => { wageByMonth[w.yearMonth] = w; });
+    const recentWages = period.months.map(mo => {
+      const w = wageByMonth[mo.ym];
+      const bonus = w ? Number(w.bonus || 0) : 0;
+      const full = w ? Number(w.totalIncome || 0) - bonus : 0; // 상여 제외 월 임금
+      const counted = w ? Math.round(full * mo.overlap / mo.monthDays) : 0;
+      return {
+        yearMonth: mo.ym, has: !!w, bonus, full, counted,
+        overlap: mo.overlap, monthDays: mo.monthDays,
+        from: fmtYMD(mo.from), to: fmtYMD(mo.to - DAY_MS),
+      };
+    });
+    const missingMonths = recentWages.filter(x => !x.has).map(x => x.yearMonth);
+    const periodFrom = fmtYMD(period.S), periodTo = fmtYMD(period.lastWorkDay);
 
     // ② 3개월 임금총액 (상여 제외)
-    const pay3 = recentWages.reduce((s, w) => {
-      const income = Number(w.totalIncome || 0);
-      const bonus = Number(w.bonus || 0);
-      return s + income - bonus;
-    }, 0);
+    const pay3 = recentWages.reduce((sum, x) => sum + x.counted, 0);
 
     // ③ 연간 상여금 → 3개월 환산
+    const oneYearAgoMs = addMonthsClamped(period.R, -12);
     const annualBonus = all
       .filter(w => {
-        const wDate = new Date(w.yearMonth + "-01");
-        const oneYearAgo = new Date(retire); oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
-        return wDate >= oneYearAgo && wDate < retire;
+        const wMs = toUTCms(w.yearMonth + "-01");
+        return wMs >= oneYearAgoMs && wMs < period.R;
       })
-      .reduce((s, w) => s + Number(w.bonus || 0), 0);
+      .reduce((sum, w) => sum + Number(w.bonus || 0), 0);
     const bonusFor3 = Math.round(annualBonus / 12 * 3);
 
     // ④ 3개월 임금총액 = 기본임금 + 상여환산
@@ -2522,7 +2566,7 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
       // 요건
       eligible, eligible1year, eligible15h, workDays, workYears, tenureYears, weeklyHours,
       // 평균임금
-      recentWages, pay3, annualBonus, bonusFor3, totalPay3, calDays3, avgDailyWage,
+      recentWages, missingMonths, periodFrom, periodTo, pay3, annualBonus, bonusFor3, totalPay3, calDays3, avgDailyWage,
       // 퇴직금
       severancePay,
       // 연차
@@ -2578,12 +2622,18 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
 
         {/* 퇴직일 */}
         <div style={{ background: T.card, borderRadius: 16, padding: 16, marginBottom: 12, border: `1px solid ${T.border}` }}>
-          <div style={{ fontSize: 13, color: T.muted, fontWeight: 700, marginBottom: 8 }}>퇴직일</div>
+          <div style={{ fontSize: 13, color: T.muted, fontWeight: 700, marginBottom: 4 }}>퇴직일</div>
+          <div style={{ fontSize: 11, color: T.orange, marginBottom: 8, lineHeight: 1.5 }}>
+            ※ 퇴직일은 <b>마지막 근무일의 다음 날</b>을 입력하세요. (예: 12월 14일까지 근무 → 12월 15일 입력)
+          </div>
           <input type="date" value={retireDate} onChange={e => { setRetireDate(e.target.value); setResult(null); }} style={iStyle} />
           {joinDate && retireDate && (() => {
-            const days = Math.floor((new Date(retireDate) - new Date(joinDate)) / (1000*60*60*24));
-            return <div style={{ fontSize: 12, color: T.muted, marginTop: 8, textAlign: "center" }}>
-              근속 <strong style={{ color: T.text }}>{days}일 ({(days/365).toFixed(1)}년)</strong>
+            const days = Math.floor((toUTCms(retireDate) - toUTCms(joinDate)) / DAY_MS);
+            const pd = calcAvgWagePeriod(retireDate);
+            return <div style={{ fontSize: 12, color: T.muted, marginTop: 8, textAlign: "center", lineHeight: 1.7 }}>
+              마지막 근무일 <strong style={{ color: T.text }}>{fmtYMD(pd.lastWorkDay)}</strong><br />
+              근속 <strong style={{ color: T.text }}>{days}일 ({(days/365).toFixed(1)}년)</strong><br />
+              평균임금 산정기간 <strong style={{ color: T.text }}>{fmtYMD(pd.S)} ~ {fmtYMD(pd.lastWorkDay)} ({pd.days}일)</strong>
             </div>;
           })()}
         </div>
@@ -2617,16 +2667,31 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
             {result.eligible && <>
               {/* 평균임금 계산 */}
               <div style={{ background: T.card, borderRadius: 16, padding: 16, marginBottom: 12, border: `1px solid ${T.border}` }}>
-                <div style={{ fontSize: 13, color: T.muted, fontWeight: 700, marginBottom: 10 }}>📊 평균임금 계산 (퇴직 전 3개월)</div>
-                {result.recentWages.length === 0
-                  ? <div style={{ fontSize: 12, color: T.orange }}>⚠ 급여 확정 데이터 없음</div>
-                  : result.recentWages.map(w => (
-                    <div key={w.yearMonth} style={{ display: "flex", justifyContent: "space-between", padding: "4px 0", borderBottom: `1px solid ${T.border}` }}>
-                      <span style={{ fontSize: 12, color: T.muted }}>{monthLabel(w.yearMonth)} (상여 {Number(w.bonus||0).toLocaleString()}원 제외)</span>
-                      <span style={{ fontSize: 12, fontWeight: 600 }}>{(Number(w.totalIncome||0)-Number(w.bonus||0)).toLocaleString()}원</span>
+                <div style={{ fontSize: 13, color: T.muted, fontWeight: 700, marginBottom: 4 }}>📊 평균임금 계산 (퇴직 전 3개월)</div>
+                <div style={{ fontSize: 11, color: T.muted, marginBottom: 10 }}>산정기간 {result.periodFrom} ~ {result.periodTo} ({result.calDays3}일)</div>
+                {result.missingMonths.length > 0 && (
+                  <div style={{ background: "#fff7ed", border: "1px solid #fdba74", borderRadius: 10, padding: "8px 10px", marginBottom: 8, fontSize: 11, color: "#c2410c", lineHeight: 1.6 }}>
+                    ⚠ {result.missingMonths.map(m => monthLabel(m)).join(", ")} 급여 기록이 없어 해당 기간 임금이 빠졌어요.
+                    급여 계산 화면에서 그 달 급여를 먼저 저장한 뒤 다시 계산해주세요.
+                  </div>
+                )}
+                {result.recentWages.map(w => (
+                  <div key={w.yearMonth} style={{ padding: "5px 0", borderBottom: `1px solid ${T.border}` }}>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <span style={{ fontSize: 12, color: w.has ? T.muted : T.orange }}>
+                        {monthLabel(w.yearMonth)} · {w.from.slice(5)} ~ {w.to.slice(5)} ({w.overlap}일)
+                      </span>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: w.has ? T.text : T.orange }}>
+                        {w.has ? `${w.counted.toLocaleString()}원` : "기록 없음"}
+                      </span>
                     </div>
-                  ))
-                }
+                    {w.has && w.overlap < w.monthDays && (
+                      <div style={{ fontSize: 10, color: T.muted, marginTop: 2 }}>
+                        월 임금 {w.full.toLocaleString()}원(상여 제외) × {w.overlap}/{w.monthDays}일
+                      </div>
+                    )}
+                  </div>
+                ))}
                 <div style={{ marginTop: 8 }}>
                   {[
                     ["기본임금 3개월 합계", result.pay3],
