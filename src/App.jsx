@@ -70,7 +70,7 @@ const COL_NOTI_LOG = "noti_log"; // 발송된 알림 이력 (관리자 알림함
 const COL_ADMIN_META = "admin_meta"; // 관리자별 메타(알림함 마지막 읽은 시각)
 const COL_COUNTERS = "counters"; // 문서번호 발급용 연도별 순번 카운터
 // 앱 버전 — 기능 추가/수정 시마다 날짜를 오늘 날짜로, 같은 날 여러 번 바뀌면 뒤 리비전(r1,r2...) 올려주세요
-const APP_VERSION = "v2026.07.13-r39";
+const APP_VERSION = "v2026.07.13-r40";
 
 // 변경 이력 (관리자 > 설정 > 변경 이력에 표시) — 수정할 때마다 맨 아래에 { v: "날짜-rN", text: "한 줄 요약" }을 추가하세요. 화면에는 최신순으로 보입니다.
 // 2026.07.13 이전은 버전 번호가 없던 "초기" 기록과 날짜별 리비전(07.03~07.09)으로 정리되어 있습니다.
@@ -180,6 +180,7 @@ const CHANGELOG = [
   { v: "07.13-r37", text: "설정에 변경 이력 항목 추가(관리자 전용)" },
   { v: "07.13-r38", text: "변경 이력에 7/13 이전 기록(초기 개발~07.09-r13) 추가" },
   { v: "07.13-r39", text: "퇴직금 평균임금 산정기간 정확화 — 퇴직일 입력 안내(마지막 근무일의 다음 날), 3개월 구간·일수 계산 수정(월말 보정), 걸치는 달 일할 반영, 급여 기록 없는 달 경고" },
+  { v: "07.13-r40", text: "퇴직소득세 세율표 오류 수정(환산과세표준 1,400만원 초과 구간 세액), 환산급여공제 1억 초과 구간 보정, 10억 초과 45% 구간 추가" },
 ];
 
 // 문서 종류
@@ -2389,17 +2390,19 @@ const CONVERTED_WAGE_DEDUCTION_BRACKETS = [
   { upTo: 8000000,   rate: 1.0,  base: 0 },
   { upTo: 70000000,  rate: 0.6,  base: 8000000 },
   { upTo: 100000000, rate: 0.55, base: 45200000 },
-  { upTo: 300000000, rate: 0.45, base: 62450000 },
-  { upTo: Infinity,  rate: 0.35, base: 152450000 },
+  { upTo: 300000000, rate: 0.45, base: 61700000 },
+  { upTo: Infinity,  rate: 0.35, base: 151700000 },
 ];
+// 소득세 기본세율 — base는 "누진공제액" (세액 = 과세표준 × 세율 − 누진공제)
 const INCOME_TAX_BRACKETS = [
-  { upTo: 14000000,   rate: 0.06, base: 0 },
-  { upTo: 50000000,   rate: 0.15, base: 840000 },
-  { upTo: 88000000,   rate: 0.24, base: 6240000 },
-  { upTo: 150000000,  rate: 0.35, base: 15360000 },
-  { upTo: 300000000,  rate: 0.38, base: 19400000 },
-  { upTo: 500000000,  rate: 0.40, base: 25400000 },
-  { upTo: Infinity,   rate: 0.42, base: 35400000 },
+  { upTo: 14000000,    rate: 0.06, base: 0 },
+  { upTo: 50000000,    rate: 0.15, base: 1260000 },
+  { upTo: 88000000,    rate: 0.24, base: 5760000 },
+  { upTo: 150000000,   rate: 0.35, base: 15440000 },
+  { upTo: 300000000,   rate: 0.38, base: 19940000 },
+  { upTo: 500000000,   rate: 0.40, base: 25940000 },
+  { upTo: 1000000000,  rate: 0.42, base: 35940000 },
+  { upTo: Infinity,    rate: 0.45, base: 65940000 },
 ];
 
 function calcTenureDeduction(years) {
@@ -2413,8 +2416,8 @@ function calcConvertedWageDeduction(amount) {
   if (amount <= 8000000) return amount;
   if (amount <= 70000000) return 8000000 + (amount - 8000000) * 0.6;
   if (amount <= 100000000) return 45200000 + (amount - 70000000) * 0.55;
-  if (amount <= 300000000) return 62450000 + (amount - 100000000) * 0.45;
-  return 152450000 + (amount - 300000000) * 0.35;
+  if (amount <= 300000000) return 61700000 + (amount - 100000000) * 0.45;
+  return 151700000 + (amount - 300000000) * 0.35;
 }
 function calcIncomeTax(taxBase) {
   if (taxBase <= 0) return 0;
