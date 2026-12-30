@@ -70,7 +70,7 @@ const COL_NOTI_LOG = "noti_log"; // 발송된 알림 이력 (관리자 알림함
 const COL_ADMIN_META = "admin_meta"; // 관리자별 메타(알림함 마지막 읽은 시각)
 const COL_COUNTERS = "counters"; // 문서번호 발급용 연도별 순번 카운터
 // 앱 버전 — 기능 추가/수정 시마다 날짜를 오늘 날짜로, 같은 날 여러 번 바뀌면 뒤 리비전(r1,r2...) 올려주세요
-const APP_VERSION = "v2026.07.13-r40";
+const APP_VERSION = "v2026.07.13-r41";
 
 // 변경 이력 (관리자 > 설정 > 변경 이력에 표시) — 수정할 때마다 맨 아래에 { v: "날짜-rN", text: "한 줄 요약" }을 추가하세요. 화면에는 최신순으로 보입니다.
 // 2026.07.13 이전은 버전 번호가 없던 "초기" 기록과 날짜별 리비전(07.03~07.09)으로 정리되어 있습니다.
@@ -181,6 +181,7 @@ const CHANGELOG = [
   { v: "07.13-r38", text: "변경 이력에 7/13 이전 기록(초기 개발~07.09-r13) 추가" },
   { v: "07.13-r39", text: "퇴직금 평균임금 산정기간 정확화 — 퇴직일 입력 안내(마지막 근무일의 다음 날), 3개월 구간·일수 계산 수정(월말 보정), 걸치는 달 일할 반영, 급여 기록 없는 달 경고" },
   { v: "07.13-r40", text: "퇴직소득세 세율표 오류 수정(환산과세표준 1,400만원 초과 구간 세액), 환산급여공제 1억 초과 구간 보정, 10억 초과 45% 구간 추가" },
+  { v: "07.13-r41", text: "퇴직금 평균임금 항목 정정 — 연차수당은 연간 합계의 3/12만 반영, 결근·지각·조퇴·외출 차감액은 지급되지 않은 임금으로 제외" },
 ];
 
 // 문서 종류
@@ -2509,10 +2510,13 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
     const recentWages = period.months.map(mo => {
       const w = wageByMonth[mo.ym];
       const bonus = w ? Number(w.bonus || 0) : 0;
-      const full = w ? Number(w.totalIncome || 0) - bonus : 0; // 상여 제외 월 임금
+      const leavePay = w ? Number(w.annualPay || 0) : 0; // 연차수당(연 1회 지급) — 아래에서 3/12로 따로 환산
+      // 결근·지각·조퇴·외출로 일하지 않아 지급되지 않은 임금은 "지급된 임금"이 아니므로 제외 (세금·보험료 등 법정공제는 제외하지 않음)
+      const cut = w ? Number(w.absentPay || 0) + Number(w.deductPay || 0) : 0;
+      const full = w ? Number(w.totalIncome || 0) - bonus - leavePay - cut : 0;
       const counted = w ? Math.round(full * mo.overlap / mo.monthDays) : 0;
       return {
-        yearMonth: mo.ym, has: !!w, bonus, full, counted,
+        yearMonth: mo.ym, has: !!w, bonus, leavePay, cut, full, counted,
         overlap: mo.overlap, monthDays: mo.monthDays,
         from: fmtYMD(mo.from), to: fmtYMD(mo.to - DAY_MS),
       };
@@ -2533,8 +2537,20 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
       .reduce((sum, w) => sum + Number(w.bonus || 0), 0);
     const bonusFor3 = Math.round(annualBonus / 12 * 3);
 
-    // ④ 3개월 임금총액 = 기본임금 + 상여환산
-    const totalPay3 = pay3 + bonusFor3;
+    // ③-2 연간 연차수당 → 3개월 환산 (상여금과 동일하게 1년치의 3/12)
+    const annualLeavePay = all
+      .filter(w => {
+        const wMs = toUTCms(w.yearMonth + "-01");
+        return wMs >= oneYearAgoMs && wMs < period.R;
+      })
+      .reduce((sum, w) => sum + Number(w.annualPay || 0), 0);
+    const leavePayFor3 = Math.round(annualLeavePay / 12 * 3);
+
+    // 결근·지각·조퇴·외출 차감 합계 (3개월 구간에 반영된 금액, 표시용)
+    const cutTotal = recentWages.reduce((sum, x) => sum + Math.round(x.cut * x.overlap / x.monthDays), 0);
+
+    // ④ 3개월 임금총액 = 기본임금 + 상여환산 + 연차수당환산
+    const totalPay3 = pay3 + bonusFor3 + leavePayFor3;
     const avgDailyWage = calDays3 > 0 ? Math.round(totalPay3 / calDays3) : 0;
 
     // ⑤ 퇴직금 = 평균임금 × 30 × (근속일수/365)
@@ -2569,7 +2585,7 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
       // 요건
       eligible, eligible1year, eligible15h, workDays, workYears, tenureYears, weeklyHours,
       // 평균임금
-      recentWages, missingMonths, periodFrom, periodTo, pay3, annualBonus, bonusFor3, totalPay3, calDays3, avgDailyWage,
+      recentWages, missingMonths, periodFrom, periodTo, pay3, annualBonus, bonusFor3, annualLeavePay, leavePayFor3, cutTotal, totalPay3, calDays3, avgDailyWage,
       // 퇴직금
       severancePay,
       // 연차
@@ -2688,17 +2704,19 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
                         {w.has ? `${w.counted.toLocaleString()}원` : "기록 없음"}
                       </span>
                     </div>
-                    {w.has && w.overlap < w.monthDays && (
+                    {w.has && (w.overlap < w.monthDays || w.cut > 0) && (
                       <div style={{ fontSize: 10, color: T.muted, marginTop: 2 }}>
-                        월 임금 {w.full.toLocaleString()}원(상여 제외) × {w.overlap}/{w.monthDays}일
+                        월 임금 {w.full.toLocaleString()}원(상여·연차수당 제외{w.cut > 0 ? `, 결근·지각 차감 ${w.cut.toLocaleString()}원 반영` : ""})
+                        {w.overlap < w.monthDays ? ` × ${w.overlap}/${w.monthDays}일` : ""}
                       </div>
                     )}
                   </div>
                 ))}
                 <div style={{ marginTop: 8 }}>
                   {[
-                    ["기본임금 3개월 합계", result.pay3],
+                    ["기본임금 3개월 합계", result.pay3, result.cutTotal > 0 ? `(결근·지각 차감 ${result.cutTotal.toLocaleString()}원 제외 후)` : ""],
                     ["연간 상여금", result.annualBonus, `(연간 합계 ÷ 12 × 3 = ${result.bonusFor3.toLocaleString()}원)`],
+                    ["연간 연차수당", result.annualLeavePay, `(연간 합계 ÷ 12 × 3 = ${result.leavePayFor3.toLocaleString()}원)`],
                     ["3개월 임금총액", result.totalPay3],
                   ].map(([l,v,c]) => (
                     <div key={l} style={{ display: "flex", justifyContent: "space-between", padding: "4px 0" }}>
