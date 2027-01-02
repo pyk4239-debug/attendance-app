@@ -70,7 +70,7 @@ const COL_NOTI_LOG = "noti_log"; // 발송된 알림 이력 (관리자 알림함
 const COL_ADMIN_META = "admin_meta"; // 관리자별 메타(알림함 마지막 읽은 시각)
 const COL_COUNTERS = "counters"; // 문서번호 발급용 연도별 순번 카운터
 // 앱 버전 — 기능 추가/수정 시마다 날짜를 오늘 날짜로, 같은 날 여러 번 바뀌면 뒤 리비전(r1,r2...) 올려주세요
-const APP_VERSION = "v2026.07.13-r41";
+const APP_VERSION = "v2026.07.13-r42";
 
 // 변경 이력 (관리자 > 설정 > 변경 이력에 표시) — 수정할 때마다 맨 아래에 { v: "날짜-rN", text: "한 줄 요약" }을 추가하세요. 화면에는 최신순으로 보입니다.
 // 2026.07.13 이전은 버전 번호가 없던 "초기" 기록과 날짜별 리비전(07.03~07.09)으로 정리되어 있습니다.
@@ -182,6 +182,7 @@ const CHANGELOG = [
   { v: "07.13-r39", text: "퇴직금 평균임금 산정기간 정확화 — 퇴직일 입력 안내(마지막 근무일의 다음 날), 3개월 구간·일수 계산 수정(월말 보정), 걸치는 달 일할 반영, 급여 기록 없는 달 경고" },
   { v: "07.13-r40", text: "퇴직소득세 세율표 오류 수정(환산과세표준 1,400만원 초과 구간 세액), 환산급여공제 1억 초과 구간 보정, 10억 초과 45% 구간 추가" },
   { v: "07.13-r41", text: "퇴직금 평균임금 항목 정정 — 연차수당은 연간 합계의 3/12만 반영, 결근·지각·조퇴·외출 차감액은 지급되지 않은 임금으로 제외" },
+  { v: "07.13-r42", text: "퇴직금 계산에 통상임금 하한 비교 적용, 결과 화면에 지급기한(마지막 근무일 + 14일) 안내 추가" },
 ];
 
 // 문서 종류
@@ -2551,7 +2552,17 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
 
     // ④ 3개월 임금총액 = 기본임금 + 상여환산 + 연차수당환산
     const totalPay3 = pay3 + bonusFor3 + leavePayFor3;
-    const avgDailyWage = calDays3 > 0 ? Math.round(totalPay3 / calDays3) : 0;
+    const avgDailyWageCalc = calDays3 > 0 ? Math.round(totalPay3 / calDays3) : 0;
+
+    // ④-2 통상임금 하한: 평균임금이 통상임금보다 낮으면 통상임금을 평균임금으로 한다 (근로기준법 제2조 제2항)
+    //      통상일급 = 통상시급 × 8시간 (앱의 연차수당 계산과 동일 기준)
+    const ordinaryDaily = Math.round(hourlyWage * 8);
+    const usedOrdinary = ordinaryDaily > 0 && avgDailyWageCalc < ordinaryDaily;
+    const avgDailyWage = usedOrdinary ? ordinaryDaily : avgDailyWageCalc;
+
+    // 지급기한: 퇴직(마지막 근무일) 후 14일 이내 (근로기준법 제36조, 당사자 합의로 연장 가능)
+    const dueMs = period.lastWorkDay + 14 * DAY_MS;
+    const payDue = `${fmtYMD(dueMs)} (${["일","월","화","수","목","금","토"][new Date(dueMs).getUTCDay()]})`;
 
     // ⑤ 퇴직금 = 평균임금 × 30 × (근속일수/365)
     const severancePay = Math.round(avgDailyWage * 30 * workYears);
@@ -2585,7 +2596,7 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
       // 요건
       eligible, eligible1year, eligible15h, workDays, workYears, tenureYears, weeklyHours,
       // 평균임금
-      recentWages, missingMonths, periodFrom, periodTo, pay3, annualBonus, bonusFor3, annualLeavePay, leavePayFor3, cutTotal, totalPay3, calDays3, avgDailyWage,
+      recentWages, missingMonths, periodFrom, periodTo, pay3, annualBonus, bonusFor3, annualLeavePay, leavePayFor3, cutTotal, totalPay3, calDays3, avgDailyWage, avgDailyWageCalc, ordinaryDaily, usedOrdinary, payDue,
       // 퇴직금
       severancePay,
       // 연차
@@ -2728,7 +2739,14 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
                     <span style={{ fontSize: 13, fontWeight: 700 }}>1일 평균임금</span>
                     <span style={{ fontSize: 14, fontWeight: 800, color: "#0891b2" }}>{result.avgDailyWage.toLocaleString()}원</span>
                   </div>
-                  <div style={{ fontSize: 10, color: T.muted }}>= 임금총액 {result.totalPay3.toLocaleString()} ÷ 달력 {result.calDays3}일</div>
+                  <div style={{ fontSize: 10, color: T.muted }}>= 임금총액 {result.totalPay3.toLocaleString()} ÷ 달력 {result.calDays3}일 = {result.avgDailyWageCalc.toLocaleString()}원</div>
+                  {result.ordinaryDaily > 0 && (
+                    <div style={{ fontSize: 10, marginTop: 4, color: result.usedOrdinary ? T.orange : T.muted, lineHeight: 1.5 }}>
+                      {result.usedOrdinary
+                        ? `⚠ 평균임금(${result.avgDailyWageCalc.toLocaleString()}원)이 통상임금(${result.ordinaryDaily.toLocaleString()}원)보다 낮아 통상임금을 적용했어요.`
+                        : `통상임금 1일 ${result.ordinaryDaily.toLocaleString()}원(통상시급 × 8시간) 이상이라 평균임금을 그대로 적용해요.`}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -2792,6 +2810,10 @@ function AdminSeverance({ users, memberInfo, annual, onBack }) {
                   <div style={{ fontSize: 13, color: "#0891b2", fontWeight: 700, marginBottom: 6 }}>실 지급액</div>
                   <div style={{ fontSize: 30, fontWeight: 800, color: "#0891b2" }}>{result.netPay.toLocaleString()}원</div>
                   <div style={{ fontSize: 11, color: T.muted, marginTop: 6 }}>근속 {result.workDays}일 ({result.workYears.toFixed(1)}년)</div>
+                </div>
+                <div style={{ marginTop: 14, background: "#fff", borderRadius: 10, padding: "10px 12px", fontSize: 11, color: T.text, lineHeight: 1.6 }}>
+                  📅 <b>지급기한 {result.payDue}</b><br />
+                  <span style={{ color: T.muted }}>퇴직금은 마지막 근무일부터 14일 이내에 지급해야 해요. 당사자 간 합의가 있으면 연장할 수 있고, 기한을 넘기면 지연이자(연 20%)가 붙어요.</span>
                 </div>
               </div>
             </>}
